@@ -1,0 +1,68 @@
+{
+  "version": "2.0.0",
+  "tasks": [
+    {
+      "label": "1. Create venv (Windows)",
+      "type": "process",
+      "command": "py",
+      "args": [
+        "-m",
+        "venv",
+        ".venv"
+      ],
+      "problemMatcher": []
+    },
+    {
+      "label": "2. Install dependencies (Windows)",
+      "type": "process",
+      "command": "${workspaceFolder}\\.venv\\Scripts\\python.exe",
+      "args": [
+        "-m",
+        "pip",
+        "install",
+        "-r",
+        "requirements-dev.txt"
+      ],
+      "problemMatcher": [],
+      "dependsOn": [
+        "1. Create venv (Windows)"
+      ]
+    },
+    {
+      "label": "3. Seed sample data (Windows)",
+      "type": "process",
+      "command": "${workspaceFolder}\\.venv\\Scripts\\python.exe",
+      "args": [
+        "-m",
+        "app.seed"
+      ],
+      "problemMatcher": [],
+      "dependsOn": [
+        "2. Install dependencies (Windows)"
+      ]
+    },
+    {
+      "label": "Run Website (Windows)",
+      "type": "process",
+      "command": "${workspaceFolder}\\.venv\\Scripts\\python.exe",
+      "args": [
+        "-m",
+        "uvicorn",
+        "app.main:app",
+        "--reload"
+      ],
+      "problemMatcher": []
+    },
+    {
+      "label": "Run tests (Windows)",
+      "type": "process",
+      "command": "${workspaceFolder}\\.venv\\Scripts\\python.exe",
+      "args": [
+        "-m",
+        "pytest",
+        "-q"
+      ],
+      "problemMatcher": []
+    }
+  ]
+}

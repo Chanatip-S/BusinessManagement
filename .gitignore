@@ -1,0 +1,24 @@
+# Python and tests
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.venv/
+venv/
+.coverage
+htmlcov/
+
+# Data files and secrets - never commit real credentials or customer records
+.env
+.env.*
+!.env.example
+*.db
+*.db-*
+*.sqlite
+*.sqlite3
+*.sqlite3-*
+*.log
+
+# OS / editor
+.DS_Store
+Thumbs.db
+.idea/
