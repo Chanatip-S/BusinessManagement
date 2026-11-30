@@ -22,5 +22,9 @@ htmlcov/
 .DS_Store
 Thumbs.db
 .idea/
-.neon
+
+# Uploaded product photos (private business data)
+product_images/
+
+# Node tooling
 node_modules/

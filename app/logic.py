@@ -34,6 +34,7 @@ def product_view(product: Product) -> ProductOut:
         quantity=product.quantity,
         low_stock_threshold=product.low_stock_threshold,
         is_low_stock=product.quantity <= product.low_stock_threshold,
+        has_image=product.image is not None,
     )
 
 

@@ -4,6 +4,9 @@ from __future__ import annotations
 import os
 from datetime import datetime, timezone
 
+from pathlib import Path
+from dotenv import load_dotenv
+
 from sqlalchemy import (
     Boolean, CheckConstraint, DateTime, ForeignKey, Index, Integer, JSON,
     String, UniqueConstraint, create_engine, event,
@@ -73,6 +76,7 @@ class Product(Base):
     is_active: Mapped[bool] = mapped_column(Boolean, default=True)
     created_at: Mapped[datetime] = mapped_column(DateTime, default=utc_now)
     updated_at: Mapped[datetime] = mapped_column(DateTime, default=utc_now, onupdate=utc_now)
+    image: Mapped["ProductImage | None"] = relationship(back_populates="product", uselist=False, lazy="selectin")
     __table_args__ = (
         UniqueConstraint("store_id", "sku", name="uq_store_sku"),
         CheckConstraint("price_cents >= 0"),
@@ -119,15 +123,50 @@ class InventoryAdjustment(Base):
     created_at: Mapped[datetime] = mapped_column(DateTime, default=utc_now)
 
 
-from dotenv import load_dotenv
+class InventoryEvent(Base):
+    """Append-only audit event for product changes, imports, images and sales.
 
-load_dotenv(".env.local")
-load_dotenv(".env")
+    A record includes the store and actor, which allows the backend to provide a
+    private history without relying on timestamps or browser-side permissions.
+    """
+    __tablename__ = "inventory_events"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    store_id: Mapped[int] = mapped_column(ForeignKey("stores.id"), index=True)
+    product_id: Mapped[int] = mapped_column(ForeignKey("products.id"), index=True)
+    user_id: Mapped[int] = mapped_column(ForeignKey("users.id"))
+    action: Mapped[str] = mapped_column(String(40), index=True)
+    changes: Mapped[dict] = mapped_column(JSON, default=dict)
+    reason: Mapped[str] = mapped_column(String(200), default="")
+    sale_id: Mapped[int | None] = mapped_column(ForeignKey("sales.id"), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=utc_now, index=True)
 
-DATABASE_URL = os.getenv("DATABASE_URL", "sqlite:///./inventory.db")
-DATABASE_URL = DATABASE_URL.replace("postgresql://", "postgresql+psycopg://", 1)
 
-engine_args = {}
+class ProductImage(Base):
+    """Private image metadata. The image bytes live outside the public web tree."""
+    __tablename__ = "product_images"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    store_id: Mapped[int] = mapped_column(ForeignKey("stores.id"), index=True)
+    product_id: Mapped[int] = mapped_column(ForeignKey("products.id"), unique=True, index=True)
+    filename: Mapped[str] = mapped_column(String(120), nullable=False)
+    uploaded_by: Mapped[int] = mapped_column(ForeignKey("users.id"))
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=utc_now)
+    product: Mapped[Product] = relationship(back_populates="image")
+
+
+def normalize_database_url(url: str) -> str:
+    """Use the synchronous Psycopg 3 driver for Neon PostgreSQL URLs."""
+    for prefix in ("postgresql://", "postgres://"):
+        if url.startswith(prefix):
+            return "postgresql+psycopg://" + url[len(prefix):]
+    return url
+
+
+# Neon CLI writes .env.local (or .env). Hosting environment variables take priority.
+project_root = Path(__file__).resolve().parent.parent
+load_dotenv(project_root / ".env.local", override=False)
+load_dotenv(project_root / ".env", override=False)
+DATABASE_URL = normalize_database_url(os.getenv("DATABASE_URL", "sqlite:///./inventory.db"))
+engine_args = {"pool_pre_ping": True}
 if DATABASE_URL.startswith("sqlite"):
     engine_args["connect_args"] = {"check_same_thread": False, "timeout": 30}
 

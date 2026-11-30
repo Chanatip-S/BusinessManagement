@@ -1,0 +1,8 @@
+{
+  "name": "stockwise",
+  "version": "3.0.1",
+  "private": true,
+  "scripts": {
+    "build": "node scripts/build.cjs"
+  }
+}

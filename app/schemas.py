@@ -160,6 +160,7 @@ class ProductOut(BaseModel):
     quantity: int
     low_stock_threshold: int
     is_low_stock: bool
+    has_image: bool = False
 
 
 class PriceMatch(BaseModel):

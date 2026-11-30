@@ -6,21 +6,30 @@ from collections import Counter
 from contextlib import asynccontextmanager
 from datetime import timedelta
 from pathlib import Path
+from io import BytesIO
+from uuid import uuid4
 
-from fastapi import Depends, FastAPI, HTTPException, Query
-from fastapi.responses import FileResponse
+from PIL import Image, ImageOps, UnidentifiedImageError
+
+from fastapi import Depends, FastAPI, HTTPException, Query, UploadFile, File
+from fastapi.responses import FileResponse, Response
 from fastapi.staticfiles import StaticFiles
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from sqlalchemy import func, or_, select, update
 from sqlalchemy.exc import IntegrityError
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, selectinload
 
 from app.database import (
-    AccessToken, InventoryAdjustment, Product, Sale, SaleItem, Store, User,
+    AccessToken, InventoryAdjustment, InventoryEvent, ProductImage, Product, Sale, SaleItem, Store, User,
     get_db, init_db, utc_now,
 )
 from app.logic import product_view, recommend_products, suggest_price
+from app.analytics import PERIODS, build_dashboard
+from app.enhancements import (
+    build_export, diff_snapshots, image_root, parse_import, product_snapshot,
+    record_event, validate_import, MAX_IMPORT_BYTES,
+)
 from app.schemas import (
     InventoryAdjust, LoginRequest, PriceSuggestionOut, ProductCreate, ProductOut,
     ProductSimilarity, ProductUpdate, RecommendedProduct, RecommendationRequest,
@@ -42,7 +51,7 @@ async def lifespan(app: FastAPI):
 
 app = FastAPI(
     title="Small Business Inventory & Sales Management API",
-    version="1.0.0",
+    version="3.0.0",
     description="Store-isolated inventory, product price comparison and sales recommendations.",
     lifespan=lifespan,
 )
@@ -299,6 +308,10 @@ def create_product(
     )
     db.add(product)
     try:
+        db.flush()
+        record_event(db, user_id=user.id, store_id=user.store_id,
+                     product_id=product.id, action="created",
+                     changes={"product": product_snapshot(product)})
         db.commit()
     except IntegrityError:
         db.rollback()
@@ -334,7 +347,7 @@ def list_products(
         statement = statement.where(func.lower(Product.category) == category.lower())
     if low_stock_only:
         statement = statement.where(Product.quantity <= Product.low_stock_threshold)
-    products = db.scalars(statement.order_by(Product.id).limit(limit).offset(offset)).all()
+    products = db.scalars(statement.options(selectinload(Product.image)).order_by(Product.id).limit(limit).offset(offset)).all()
     return [product_view(p) for p in products]
 
 
@@ -372,6 +385,7 @@ def edit_product(
         raise HTTPException(422, "Pass a value or omit the field; null is not supported")
     # Keep the previous amount so quantity edits can be added to the audit trail.
     old_qty = product.quantity
+    before = product_snapshot(product)
     for field, value in changes.items():
         if field == "price":
             product.price_cents = dollars_to_cents(value)
@@ -379,6 +393,11 @@ def edit_product(
             setattr(product, field, value.strip())
         else:
             setattr(product, field, value)
+    after = product_snapshot(product)
+    if before != after:
+        record_event(db, user_id=user.id, store_id=user.store_id,
+                     product_id=product.id, action="edited",
+                     changes=diff_snapshots(before, after), reason="Product details edited")
     if product.quantity != old_qty:
         db.add(InventoryAdjustment(
             store_id=user.store_id, product_id=product.id, user_id=user.id,
@@ -405,6 +424,10 @@ def adjust_stock(
     product = product_in_store(db, product_id, user.store_id)
     previous = product.quantity
     product.quantity = payload.quantity
+    record_event(db, user_id=user.id, store_id=user.store_id,
+                 product_id=product.id, action="stock_adjusted",
+                 changes={"quantity": {"before": previous, "after": payload.quantity}},
+                 reason=payload.reason.strip())
     db.add(InventoryAdjustment(
         store_id=user.store_id, product_id=product.id, user_id=user.id,
         old_quantity=previous, new_quantity=payload.quantity, reason=payload.reason.strip(),
@@ -423,6 +446,9 @@ def archive_product(
     Past sales must continue to reference their original products."""
     product = product_in_store(db, product_id, user.store_id)
     product.is_active = False  # Preserve past sales and audit history.
+    record_event(db, user_id=user.id, store_id=user.store_id,
+                 product_id=product.id, action="archived",
+                 changes={"is_active": {"before": True, "after": False}})
     db.commit()
     return {"message": "Product archived", "product_id": product_id}
 
@@ -521,6 +547,16 @@ def record_sale(
         items=items,
     )
     db.add(sale)
+    db.flush()  # Obtain the sale ID so history links to this receipt.
+    for product_id, quantity in quantities.items():
+        product = product_map[product_id]
+        # Refresh after the conditional UPDATE to record the final quantity.
+        db.refresh(product, attribute_names=["quantity"])
+        record_event(db, user_id=user.id, store_id=user.store_id,
+                     product_id=product_id, action="sale",
+                     changes={"quantity": {"before": product.quantity + quantity,
+                                           "after": product.quantity}},
+                     reason=f"Checkout #{sale.id}", sale_id=sale.id)
     db.commit()
     db.refresh(sale)
     return sale_view(sale)
@@ -603,6 +639,20 @@ def sales_report(
     }
 
 
+@app.get("/analytics/dashboard", tags=["Analytics"])
+def analytics_dashboard(
+    period: str = Query(default="30d", pattern="^(7d|30d|12m)$"),
+    user: User = Depends(roles("owner", "manager")),
+    db: Session = Depends(get_db),
+):
+    """Return store-private chart datasets and summary statistics.
+
+    Valid periods: 7d, 30d, 12m. All time grouping uses UTC; archived products
+    still appear in historical sales, and gross revenue excludes cost/profit.
+    """
+    return build_dashboard(db, user.store_id, period)
+
+
 @app.get("/inventory/adjustments", tags=["Inventory"])
 def inventory_history(
     limit: int = Query(default=50, ge=1, le=200),
@@ -623,3 +673,191 @@ def inventory_history(
         }
         for row in rows
     ]
+
+
+# ---- Stockwise V2: Private inventory history ---------------------------------
+
+@app.get("/inventory/events", tags=["Inventory history"])
+def inventory_events(
+    product_id: int | None = None,
+    limit: int = Query(default=100, ge=1, le=500),
+    user: User = Depends(roles("owner", "manager")),
+    db: Session = Depends(get_db),
+):
+    """Show who changed a product and what changed, in newest-first order.
+
+    The store filter is mandatory, and staff cannot access the audit log.
+    No route supports modifying or deleting saved events.
+    """
+    query = select(InventoryEvent).where(InventoryEvent.store_id == user.store_id)
+    if product_id is not None:
+        product_in_store(db, product_id, user.store_id, active=False)
+        query = query.where(InventoryEvent.product_id == product_id)
+    events = db.scalars(query.order_by(InventoryEvent.created_at.desc(), InventoryEvent.id.desc()).limit(limit)).all()
+    actors = {u.id: u.full_name for u in db.scalars(select(User).where(User.store_id == user.store_id)).all()}
+    product_ids = {event.product_id for event in events}
+    names = {p.id: p.name for p in db.scalars(select(Product).where(
+        Product.store_id == user.store_id, Product.id.in_(product_ids)
+    )).all()}
+    return [{"id": item.id, "product_id": item.product_id,
+             "product_name": names.get(item.product_id, "Unknown"),
+             "user_name": actors.get(item.user_id, "Unknown"),
+             "action": item.action, "changes": item.changes,
+             "reason": item.reason, "sale_id": item.sale_id,
+             "created_at": item.created_at.isoformat() + "Z"} for item in events]
+
+
+# ---- Stockwise V2: CSV / XLSX import and export -------------------------------
+
+@app.get("/inventory/export", tags=["Import / Export"])
+def export_inventory(
+    format: str = Query(default="csv", pattern="^(csv|xlsx)$"),
+    user: User = Depends(roles("owner", "manager")),
+    db: Session = Depends(get_db),
+):
+    """Download this store's active products as a CSV or formatted Excel file."""
+    products = db.scalars(select(Product).where(
+        Product.store_id == user.store_id, Product.is_active.is_(True)
+    ).order_by(Product.id)).all()
+    content, media_type, ext = build_export(products, format)
+    return Response(content=content, media_type=media_type, headers={
+        "Content-Disposition": f'attachment; filename="stockwise-inventory.{ext}"',
+        "Cache-Control": "no-store",
+    })
+
+
+@app.post("/inventory/import", tags=["Import / Export"])
+async def import_inventory(
+    file: UploadFile = File(...),
+    preview: bool = Query(default=True),
+    user: User = Depends(roles("owner", "manager")),
+    db: Session = Depends(get_db),
+):
+    """Validate an entire spreadsheet before applying an atomic bulk import.
+
+    Preview is the default. Rows containing invalid data or duplicate SKUs
+    block the whole import; nothing is silently overwritten or partially saved.
+    """
+    data = await file.read(MAX_IMPORT_BYTES + 1)
+    await file.close()
+    rows = parse_import(data, file.filename or "")
+    cleaned, errors = validate_import(db, user.store_id, rows)
+    outcome = {"valid_count": len(cleaned), "errors": errors,
+               "preview": [{"sku": p.sku, "name": p.name, "price": float(p.price),
+                            "quantity": p.quantity} for p in cleaned[:8]],
+               "imported_count": 0}
+    if preview or errors:
+        return outcome
+    try:
+        for payload in cleaned:
+            product = Product(
+                store_id=user.store_id, sku=payload.sku.strip(), name=payload.name.strip(),
+                category=payload.category.strip(), brand=payload.brand.strip(),
+                condition=payload.condition, tags=payload.tags,
+                storage_location=payload.storage_location.strip(),
+                price_cents=dollars_to_cents(payload.price), quantity=payload.quantity,
+                low_stock_threshold=payload.low_stock_threshold,
+            )
+            db.add(product)
+            db.flush()
+            record_event(db, user_id=user.id, store_id=user.store_id,
+                         product_id=product.id, action="imported",
+                         changes={"product": product_snapshot(product)},
+                         reason="Spreadsheet import")
+        db.commit()
+    except IntegrityError as exc:
+        db.rollback()
+        raise HTTPException(409, "One or more SKUs already exist; import was cancelled") from exc
+    outcome["imported_count"] = len(cleaned)
+    return outcome
+
+
+# ---- Stockwise V2: Authenticated product image storage ----------------------
+
+@app.post("/products/{product_id}/image", tags=["Product images"])
+async def upload_product_image(
+    product_id: int,
+    file: UploadFile = File(...),
+    user: User = Depends(roles("owner", "manager")),
+    db: Session = Depends(get_db),
+):
+    """Validate an uploaded image, strip metadata, and store one private photo.
+
+    Images are re-encoded as WebP with a maximum 1600px side. Never trust a
+    filename, image extension, or client-reported MIME type.
+    """
+    product = product_in_store(db, product_id, user.store_id)
+    content = await file.read(5 * 1024 * 1024 + 1)
+    await file.close()
+    if len(content) > 5 * 1024 * 1024:
+        raise HTTPException(413, "Image exceeds the 5 MB upload limit")
+    try:
+        Image.MAX_IMAGE_PIXELS = 20_000_000
+        with Image.open(BytesIO(content)) as candidate:
+            if candidate.format not in {"JPEG", "PNG", "WEBP"}:
+                raise HTTPException(422, "Use a JPEG, PNG or WebP image")
+            candidate.load()
+            picture = ImageOps.exif_transpose(candidate).convert("RGB")
+            picture.thumbnail((1600, 1600))
+            output = BytesIO()
+            picture.save(output, format="WEBP", quality=82)
+    except (UnidentifiedImageError, OSError, ValueError, Image.DecompressionBombError) as exc:
+        raise HTTPException(422, "Invalid or unsafe image") from exc
+    folder = image_root() / str(user.store_id)
+    folder.mkdir(parents=True, exist_ok=True)
+    new_name = uuid4().hex + ".webp"
+    target = folder / new_name
+    target.write_bytes(output.getvalue())
+    old = product.image
+    old_name = old.filename if old else None
+    if old:
+        old.filename = new_name
+        old.uploaded_by = user.id
+        old.created_at = utc_now()
+    else:
+        db.add(ProductImage(store_id=user.store_id, product_id=product.id,
+                            filename=new_name, uploaded_by=user.id))
+    record_event(db, user_id=user.id, store_id=user.store_id,
+                 product_id=product.id, action="image_uploaded", reason="Product photo updated")
+    try:
+        db.commit()
+    except Exception:
+        db.rollback()
+        target.unlink(missing_ok=True)
+        raise
+    if old_name:
+        (folder / old_name).unlink(missing_ok=True)
+    return {"product_id": product.id, "has_image": True}
+
+
+@app.get("/products/{product_id}/image", tags=["Product images"])
+def get_product_image(
+    product_id: int, user: User = Depends(current_user), db: Session = Depends(get_db),
+):
+    """Serve the image only after validating login and matching store ID."""
+    product = product_in_store(db, product_id, user.store_id)
+    if not product.image:
+        raise HTTPException(404, "Product has no image")
+    path = image_root() / str(user.store_id) / product.image.filename
+    if not path.is_file():
+        raise HTTPException(404, "Image file is missing from storage")
+    return FileResponse(path, media_type="image/webp", headers={"Cache-Control": "private, no-store"})
+
+
+@app.delete("/products/{product_id}/image", tags=["Product images"])
+def delete_product_image(
+    product_id: int,
+    user: User = Depends(roles("owner", "manager")),
+    db: Session = Depends(get_db),
+):
+    """Remove the image association and log who removed it."""
+    product = product_in_store(db, product_id, user.store_id)
+    if not product.image:
+        raise HTTPException(404, "Product has no image")
+    filename = product.image.filename
+    db.delete(product.image)
+    record_event(db, user_id=user.id, store_id=user.store_id,
+                 product_id=product.id, action="image_removed", reason="Product photo removed")
+    db.commit()
+    (image_root() / str(user.store_id) / filename).unlink(missing_ok=True)
+    return {"product_id": product.id, "has_image": False}
