@@ -119,7 +119,14 @@ class InventoryAdjustment(Base):
     created_at: Mapped[datetime] = mapped_column(DateTime, default=utc_now)
 
 
+from dotenv import load_dotenv
+
+load_dotenv(".env.local")
+load_dotenv(".env")
+
 DATABASE_URL = os.getenv("DATABASE_URL", "sqlite:///./inventory.db")
+DATABASE_URL = DATABASE_URL.replace("postgresql://", "postgresql+psycopg://", 1)
+
 engine_args = {}
 if DATABASE_URL.startswith("sqlite"):
     engine_args["connect_args"] = {"check_same_thread": False, "timeout": 30}
